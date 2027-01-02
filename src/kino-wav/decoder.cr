@@ -138,13 +138,16 @@ module Kino::WAV
     private def parse_headers! : Nil
       header = Bytes.new(12)
       raise Error.new("Truncated WAV RIFF header") unless read_exact(header)
-      unless String.new(header[0, 4]) == "RIFF" && String.new(header[8, 4]) == "WAVE"
+      magic = String.new(header[0, 4])
+      unless (magic == "RIFF" || magic == "RF64") && String.new(header[8, 4]) == "WAVE"
         raise Error.new("Not a RIFF/WAVE stream")
       end
 
       found_fmt = false
       found_data = false
       data_size = 0_i64
+      rf64_data_size : Int64? = nil
+      rf64_sample_count : Int64? = nil
       chunk_hdr = Bytes.new(8)
 
       while read_exact(chunk_hdr)
@@ -152,13 +155,15 @@ module Kino::WAV
         chunk_size = IO::ByteFormat::LittleEndian.decode(UInt32, chunk_hdr[4, 4]).to_i64
 
         case chunk_id
+        when "ds64"
+          rf64_data_size, rf64_sample_count = parse_ds64_chunk!(chunk_size)
         when "fmt "
           parse_fmt_chunk!(chunk_size)
           found_fmt = true
         when "fact"
           parse_fact_chunk!(chunk_size)
         when "data"
-          data_size = chunk_size
+          data_size = (chunk_size == 0xFFFFFFFF_i64 && rf64_data_size) ? rf64_data_size : chunk_size
           @data_offset = current_io_pos
           found_data = true
           break
@@ -170,7 +175,22 @@ module Kino::WAV
 
       raise Error.new("Missing WAV fmt chunk") unless found_fmt
       raise Error.new("Missing WAV data chunk") unless found_data
+      if @fact_frames.nil? && (sc = rf64_sample_count) && sc > 0
+        @fact_frames = sc
+      end
       @total_frames = compute_total_frames(data_size)
+    end
+
+    private def parse_ds64_chunk!(chunk_size : Int64) : {Int64, Int64}
+      raise Error.new("Truncated RF64 ds64 chunk") if chunk_size < 28
+      buf = Bytes.new(28)
+      raise Error.new("Truncated RF64 ds64 chunk") unless read_exact(buf)
+      le = IO::ByteFormat::LittleEndian
+      data_size = le.decode(UInt64, buf[8, 8]).to_i64
+      sample_count = le.decode(UInt64, buf[16, 8]).to_i64
+      rem = chunk_size - 28 + (chunk_size.odd? ? 1_i64 : 0_i64)
+      skip_bytes(rem) if rem > 0
+      {data_size, sample_count}
     end
 
     private def current_io_pos : Int64?

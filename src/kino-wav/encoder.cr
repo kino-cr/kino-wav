@@ -11,9 +11,11 @@ module Kino::WAV
     getter format : SampleFormat
     getter frames_written : Int64 = 0_i64
     getter? finished : Bool = false
+    getter? rf64 : Bool = false
 
     @io : IO
     @start_pos : Int64? = nil
+    @ds64_pos : Int64? = nil
     @fact_samples_pos : Int64? = nil
     @data_size_pos : Int64? = nil
     @header_bytes : Int64 = 44_i64
@@ -26,7 +28,8 @@ module Kino::WAV
     @ima_step_indices : Slice(Int32) = Slice(Int32).empty
 
     def initialize(@io : IO, *, @sample_rate : Int32 = 48_000, @channels : Int32 = 2,
-                   @format : SampleFormat = SampleFormat::PCM16, total_frames : Int64? = nil)
+                   @format : SampleFormat = SampleFormat::PCM16, total_frames : Int64? = nil,
+                   rf64 : Bool = false)
       raise ArgumentError.new("WAV sample rate must be positive") unless @sample_rate > 0
       if @format.adpcm?
         raise ArgumentError.new("#{@format} supports 1-2 channels, got #{@channels}") unless {1, 2}.includes?(@channels)
@@ -43,7 +46,19 @@ module Kino::WAV
         raise ArgumentError.new("WAV channels must be in 1..8, got #{@channels}") unless (1..8).includes?(@channels)
         @block_align = @channels * @format.bytes_per_sample
       end
+      @rf64 = rf64 || exceeds_riff_limit?(total_frames)
       write_header(total_frames)
+    end
+
+    private def exceeds_riff_limit?(total_frames : Int64?) : Bool
+      return false unless tf = total_frames
+      est_data = if @format.adpcm?
+                   blocks = tf <= 0 ? 0_i64 : (tf + @samples_per_block - 1) // @samples_per_block
+                   blocks * @block_align
+                 else
+                   tf * @block_align
+                 end
+      est_data + 128_i64 > UInt32::MAX
     end
 
     # Creates an `Encoder`, yields it to the block, and automatically calls `#finish`
@@ -115,29 +130,42 @@ module Kino::WAV
       @frames_written += samples.size // @channels
     end
 
-    # Flushes any pending ADPCM block, backpatches RIFF/`fact`/`data` sizes if *io* is seekable, then flushes.
+    # Flushes any pending ADPCM block, backpatches RIFF/RF64 `ds64`/`fact`/`data` sizes if *io* is seekable, then flushes.
     def finish : Nil
       return if @finished
       flush_adpcm_block! if @format.adpcm? && @adpcm_buffered_frames > 0
 
       pad = @data_bytes.odd? ? 1_i64 : 0_i64
       riff_payload = (@header_bytes - 8_i64) + @data_bytes + pad
-      if riff_payload > UInt32::MAX
-        raise Error.new("WAV data size exceeds 4 GiB RIFF limit")
+      if !@rf64 && riff_payload > UInt32::MAX
+        raise Error.new("WAV data size exceeds 4 GiB RIFF limit (pass rf64: true for >4 GiB RF64 WAV)")
       end
       @io.write_byte(0_u8) if pad == 1
       if start = @start_pos
         le = IO::ByteFormat::LittleEndian
         end_pos = @io.pos
-        @io.pos = start + 4
-        @io.write_bytes(riff_payload.to_u32, le)
-        if fact_pos = @fact_samples_pos
-          @io.pos = fact_pos
-          @io.write_bytes(@frames_written.to_u32, le)
-        end
-        if data_pos = @data_size_pos
-          @io.pos = data_pos
-          @io.write_bytes(@data_bytes.to_u32, le)
+        if @rf64
+          if ds64_pos = @ds64_pos
+            @io.pos = ds64_pos
+            @io.write_bytes(riff_payload.to_u64, le)
+            @io.write_bytes(@data_bytes.to_u64, le)
+            @io.write_bytes(@frames_written.to_u64, le)
+          end
+          if fact_pos = @fact_samples_pos
+            @io.pos = fact_pos
+            @io.write_bytes(@frames_written > UInt32::MAX ? 0xFFFFFFFF_u32 : @frames_written.to_u32, le)
+          end
+        else
+          @io.pos = start + 4
+          @io.write_bytes(riff_payload.to_u32, le)
+          if fact_pos = @fact_samples_pos
+            @io.pos = fact_pos
+            @io.write_bytes(@frames_written.to_u32, le)
+          end
+          if data_pos = @data_size_pos
+            @io.pos = data_pos
+            @io.write_bytes(@data_bytes.to_u32, le)
+          end
         end
         @io.pos = end_pos
       end
@@ -197,20 +225,32 @@ module Kino::WAV
 
     private def write_pcm_header(total_frames : Int64?, le : IO::ByteFormat) : Nil
       byte_rate = (@sample_rate * @block_align).to_u32
-      @header_bytes = 44_i64
+      ds64_bytes = @rf64 ? 36_i64 : 0_i64
+      @header_bytes = 44_i64 + ds64_bytes
 
-      data_size = if tf = total_frames
-                    (tf * @block_align).to_u32
-                  elsif @start_pos
-                    0_u32
-                  else
-                    0xFFFFFFFF_u32
-                  end
-      riff_size = data_size == 0xFFFFFFFF_u32 ? 0xFFFFFFFF_u32 : (36_u32 + data_size)
+      data_size64 = total_frames ? (total_frames * @block_align) : 0_i64
+      riff_size64 = total_frames ? ((@header_bytes - 8_i64) + data_size64) : 0_i64
 
-      @io << "RIFF"
-      @io.write_bytes(riff_size, le)
-      @io << "WAVEfmt "
+      if @rf64
+        @io << "RF64"
+        @io.write_bytes(0xFFFFFFFF_u32, le)
+        @io << "WAVE"
+        write_ds64_chunk(riff_size64, data_size64, total_frames || 0_i64, le)
+      else
+        data_size32 = if total_frames
+                        data_size64.to_u32
+                      elsif @start_pos
+                        0_u32
+                      else
+                        0xFFFFFFFF_u32
+                      end
+        riff_size32 = data_size32 == 0xFFFFFFFF_u32 ? 0xFFFFFFFF_u32 : (36_u32 + data_size32)
+        @io << "RIFF"
+        @io.write_bytes(riff_size32, le)
+        @io << "WAVE"
+      end
+
+      @io << "fmt "
       @io.write_bytes(16_u32, le)
       @io.write_bytes(@format.wav_format_tag, le)
       @io.write_bytes(@channels.to_u16, le)
@@ -219,29 +259,63 @@ module Kino::WAV
       @io.write_bytes(@block_align.to_u16, le)
       @io.write_bytes(@format.bits_per_sample, le)
       @io << "data"
-      @data_size_pos = @start_pos ? @start_pos.not_nil! + 40_i64 : nil
-      @io.write_bytes(data_size, le)
+      @data_size_pos = @start_pos ? @start_pos.not_nil! + @header_bytes - 4_i64 : nil
+      if @rf64
+        @io.write_bytes(0xFFFFFFFF_u32, le)
+      elsif total_frames
+        @io.write_bytes(data_size64.to_u32, le)
+      elsif @start_pos
+        @io.write_bytes(0_u32, le)
+      else
+        @io.write_bytes(0xFFFFFFFF_u32, le)
+      end
+    end
+
+    private def write_ds64_chunk(riff_size : Int64, data_size : Int64, sample_count : Int64, le : IO::ByteFormat) : Nil
+      @io << "ds64"
+      @io.write_bytes(28_u32, le)
+      @ds64_pos = @start_pos ? @start_pos.not_nil! + 20_i64 : nil
+      @io.write_bytes(riff_size.to_u64, le)
+      @io.write_bytes(data_size.to_u64, le)
+      @io.write_bytes(sample_count.to_u64, le)
+      @io.write_bytes(0_u32, le) # tableLength
     end
 
     private def write_adpcm_header(total_frames : Int64?, le : IO::ByteFormat) : Nil
       byte_rate = ((@sample_rate.to_i64 * @block_align + @samples_per_block // 2) // @samples_per_block).to_u32
       fmt_chunk_size = @format.imaadpcm? ? 20_u32 : 50_u32
       include_fact = !@start_pos.nil? || !total_frames.nil?
-      @header_bytes = 12_i64 + (8_i64 + fmt_chunk_size) + (include_fact ? 12_i64 : 0_i64) + 8_i64
+      ds64_bytes = @rf64 ? 36_i64 : 0_i64
+      @header_bytes = 12_i64 + ds64_bytes + (8_i64 + fmt_chunk_size) + (include_fact ? 12_i64 : 0_i64) + 8_i64
 
-      data_size = if tf = total_frames
-                    blocks = tf <= 0 ? 0_i64 : (tf + @samples_per_block - 1) // @samples_per_block
-                    (blocks * @block_align).to_u32
-                  elsif @start_pos
-                    0_u32
-                  else
-                    0xFFFFFFFF_u32
-                  end
-      riff_size = data_size == 0xFFFFFFFF_u32 ? 0xFFFFFFFF_u32 : ((@header_bytes - 8_i64) + data_size.to_i64).to_u32
+      data_size64 = if tf = total_frames
+                      blocks = tf <= 0 ? 0_i64 : (tf + @samples_per_block - 1) // @samples_per_block
+                      blocks * @block_align
+                    else
+                      0_i64
+                    end
+      riff_size64 = total_frames ? ((@header_bytes - 8_i64) + data_size64) : 0_i64
 
-      @io << "RIFF"
-      @io.write_bytes(riff_size, le)
-      @io << "WAVEfmt "
+      if @rf64
+        @io << "RF64"
+        @io.write_bytes(0xFFFFFFFF_u32, le)
+        @io << "WAVE"
+        write_ds64_chunk(riff_size64, data_size64, total_frames || 0_i64, le)
+      else
+        data_size32 = if total_frames
+                        data_size64.to_u32
+                      elsif @start_pos
+                        0_u32
+                      else
+                        0xFFFFFFFF_u32
+                      end
+        riff_size32 = data_size32 == 0xFFFFFFFF_u32 ? 0xFFFFFFFF_u32 : ((@header_bytes - 8_i64) + data_size32.to_i64).to_u32
+        @io << "RIFF"
+        @io.write_bytes(riff_size32, le)
+        @io << "WAVE"
+      end
+
+      @io << "fmt "
       @io.write_bytes(fmt_chunk_size, le)
       @io.write_bytes(@format.wav_format_tag, le)
       @io.write_bytes(@channels.to_u16, le)
@@ -266,36 +340,45 @@ module Kino::WAV
       if include_fact
         @io << "fact"
         @io.write_bytes(4_u32, le)
-        @fact_samples_pos = @start_pos ? @start_pos.not_nil! + 12_i64 + 8_i64 + fmt_chunk_size + 8_i64 : nil
-        @io.write_bytes((total_frames || 0_i64).to_u32, le)
+        @fact_samples_pos = @start_pos ? @start_pos.not_nil! + 12_i64 + ds64_bytes + 8_i64 + fmt_chunk_size + 8_i64 : nil
+        tf_val = total_frames || 0_i64
+        @io.write_bytes(tf_val > UInt32::MAX ? 0xFFFFFFFF_u32 : tf_val.to_u32, le)
       end
 
       @io << "data"
       @data_size_pos = @start_pos ? @start_pos.not_nil! + @header_bytes - 4_i64 : nil
-      @io.write_bytes(data_size, le)
+      if @rf64
+        @io.write_bytes(0xFFFFFFFF_u32, le)
+      elsif total_frames
+        @io.write_bytes(data_size64.to_u32, le)
+      elsif @start_pos
+        @io.write_bytes(0_u32, le)
+      else
+        @io.write_bytes(0xFFFFFFFF_u32, le)
+      end
     end
   end
 
   # Encodes interleaved `Float32` PCM samples into *io*.
   def self.encode(io : IO, samples : Slice(Float32), *, sample_rate : Int32 = 48_000, channels : Int32 = 2,
-                  format : SampleFormat = SampleFormat::PCM16) : Nil
+                  format : SampleFormat = SampleFormat::PCM16, rf64 : Bool = false) : Nil
     total_frames = channels > 0 ? (samples.size // channels).to_i64 : 0_i64
     enc = Encoder.new(io, sample_rate: sample_rate, channels: channels, format: format,
-      total_frames: total_frames)
+      total_frames: total_frames, rf64: rf64)
     enc.write_interleaved(samples)
     enc.finish
   end
 
   # Encodes interleaved `Float32` PCM samples to a `Bytes` buffer.
   def self.encode(samples : Slice(Float32), *, sample_rate : Int32 = 48_000, channels : Int32 = 2,
-                  format : SampleFormat = SampleFormat::PCM16) : Bytes
+                  format : SampleFormat = SampleFormat::PCM16, rf64 : Bool = false) : Bytes
     initial_cap = if format.adpcm?
-                    96 + (samples.size // 2) + Encoder::ADPCM_BLOCK_ALIGN
+                    132 + (samples.size // 2) + Encoder::ADPCM_BLOCK_ALIGN
                   else
-                    44 + samples.size * format.bytes_per_sample
+                    80 + samples.size * format.bytes_per_sample
                   end
     io = IO::Memory.new(initial_cap)
-    encode(io, samples, sample_rate: sample_rate, channels: channels, format: format)
+    encode(io, samples, sample_rate: sample_rate, channels: channels, format: format, rf64: rf64)
     io.to_slice
   end
 end

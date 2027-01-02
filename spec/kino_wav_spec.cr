@@ -525,4 +525,63 @@ describe Kino::WAV do
       end
     end
   end
+
+  it "encodes and decodes RF64 (>4 GiB) WAV streams and interoperates with ffmpeg" do
+    sr = 48_000
+    frames = 2400
+    samples = Slice(Float32).new(frames * 2) { |i| (Math.sin(2.0 * Math::PI * 440.0 * (i // 2) / sr) * 0.5).to_f32 }
+
+    bytes = Kino::WAV.encode(samples, sample_rate: sr, channels: 2, format: Kino::WAV::SampleFormat::PCM16, rf64: true)
+    String.new(bytes[0, 4]).should eq("RF64")
+    String.new(bytes[12, 4]).should eq("ds64")
+
+    dec = Kino::WAV.decode(bytes)
+    dec.sample_rate.should eq(sr)
+    dec.channels.should eq(2)
+    dec.frames.should eq(frames)
+    wav_correlation(samples, dec.samples).should be > 0.9999
+
+    # Streaming RF64 backpatch via Encoder.open
+    io = IO::Memory.new
+    Kino::WAV::Encoder.open(io, sample_rate: sr, channels: 2, format: Kino::WAV::SampleFormat::Float32, rf64: true) do |enc|
+      enc.rf64?.should be_true
+      enc.write_interleaved(samples[0, 1200])
+      enc.write_interleaved(samples[1200..])
+    end
+    io.rewind
+    dec2 = Kino::WAV.decode(io)
+    dec2.frames.should eq(frames)
+    wav_correlation(samples, dec2.samples).should be > 0.9999
+
+    if ffmpeg = Process.find_executable("ffmpeg")
+      # 1. Decode our RF64 WAV with ffmpeg
+      enc_tmp = File.tempfile("kino-wav-rf64-out", ".wav")
+      ff_tmp = File.tempfile("kino-wav-rf64-ff", ".wav")
+      begin
+        File.write(enc_tmp.path, bytes)
+        err = IO::Memory.new
+        st = Process.run(ffmpeg, ["-v", "error", "-i", enc_tmp.path, "-f", "null", "-"], output: Process::Redirect::Close, error: err)
+        st.success?.should be_true
+        err.to_s.should eq("")
+
+        # 2. Decode an ffmpeg-generated RF64 WAV (-rf64 always)
+        st2 = Process.run(
+          ffmpeg,
+          ["-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.1", "-c:a", "pcm_s16le", "-rf64", "always", ff_tmp.path],
+          output: Process::Redirect::Close,
+          error: Process::Redirect::Close
+        )
+        st2.success?.should be_true
+        ff_bytes = File.read(ff_tmp.path).to_slice
+        String.new(ff_bytes[0, 4]).should eq("RF64")
+        ff_dec = Kino::WAV.decode(ff_bytes)
+        ff_dec.sample_rate.should eq(48_000)
+        ff_dec.channels.should eq(1)
+        ff_dec.frames.should eq(4800)
+      ensure
+        enc_tmp.delete
+        ff_tmp.delete
+      end
+    end
+  end
 end
