@@ -1,6 +1,6 @@
 module Kino::WAV
   # Pure-Crystal streaming RIFF/WAVE encoder operating on any Crystal `IO`.
-  # Supports PCM16, PCM24, and IEEE Float32. When *io* is seekable, `#finish`
+  # Supports PCM16, PCM24, IEEE Float32/Float64, A-law, and u-law. When *io* is seekable, `#finish`
   # backpatches the exact RIFF and `data` chunk sizes; for non-seekable streams,
   # pass `total_frames:` or leave it nil to emit streaming `0xFFFFFFFF` sizes.
   class Encoder
@@ -55,6 +55,14 @@ module Kino::WAV
         samples.each_with_index do |sample, i|
           clamped = sample.finite? ? sample.clamp(-1.0_f32, 1.0_f32) : 0.0_f32
           le.encode(clamped, buf[i * 4, 4])
+        end
+        @io.write(buf)
+        @data_bytes += buf.size
+      in .float64?
+        buf = Bytes.new(samples.size * 8)
+        samples.each_with_index do |sample, i|
+          clamped = sample.finite? ? sample.clamp(-1.0_f32, 1.0_f32).to_f64 : 0.0_f64
+          le.encode(clamped, buf[i * 8, 8])
         end
         @io.write(buf)
         @data_bytes += buf.size

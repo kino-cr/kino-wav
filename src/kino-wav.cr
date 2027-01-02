@@ -8,6 +8,7 @@ module Kino::WAV
     PCM16   = 1_u16
     PCM24   = 2_u16
     Float32 = 3_u16
+    Float64 = 4_u16
     ALaw    = 6_u16
     ULaw    = 7_u16
 
@@ -16,6 +17,7 @@ module Kino::WAV
       in .pcm16?   then 16_u16
       in .pcm24?   then 24_u16
       in .float32? then 32_u16
+      in .float64? then 64_u16
       in .a_law?   then 8_u16
       in .u_law?   then 8_u16
       end
@@ -27,10 +29,10 @@ module Kino::WAV
 
     def wav_format_tag : UInt16
       case self
-      in .pcm16?, .pcm24? then 1_u16
-      in .float32?        then 3_u16
-      in .a_law?          then 6_u16
-      in .u_law?          then 7_u16
+      in .pcm16?, .pcm24?     then 1_u16
+      in .float32?, .float64? then 3_u16
+      in .a_law?              then 6_u16
+      in .u_law?              then 7_u16
       end
     end
   end

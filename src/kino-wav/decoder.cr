@@ -1,6 +1,6 @@
 module Kino::WAV
   # Pure-Crystal streaming RIFF/WAVE decoder operating on any Crystal `IO`.
-  # Supports PCM8, PCM16, PCM24, PCM32, IEEE Float32, and WAVE_FORMAT_EXTENSIBLE.
+  # Supports PCM8, PCM16, PCM24, PCM32, IEEE Float32/Float64, and WAVE_FORMAT_EXTENSIBLE.
   # Sequential reads work on both seekable and non-seekable streams (pipes/sockets);
   # `#seek` works whenever the backing `IO` supports seeking.
   class Decoder
@@ -238,8 +238,10 @@ module Kino::WAV
     end
 
     private def validate_float! : Nil
-      raise Error.new("Unsupported WAV IEEE float bit depth: #{@bits_per_sample}") unless @bits_per_sample == 32
-      expected_align = @channels * 4
+      unless {32, 64}.includes?(@bits_per_sample)
+        raise Error.new("Unsupported WAV IEEE float bit depth: #{@bits_per_sample}")
+      end
+      expected_align = @channels * (@bits_per_sample // 8)
       raise Error.new("Invalid WAV block_align #{@block_align} (expected >= #{expected_align})") if @block_align < expected_align
     end
 
@@ -264,8 +266,7 @@ module Kino::WAV
           off = frame_off + channel * bytes_per_sample
           sample = case @audio_format
                    when FORMAT_IEEE_FLOAT
-                     val = le.decode(Float32, src[off, 4])
-                     val.finite? ? val.clamp(-1.0_f32, 1.0_f32) : 0.0_f32
+                     decode_float_sample(src, off)
                    when FORMAT_ALAW
                      ::Kino::PCM::G711.decode_alaw(src[off])
                    when FORMAT_ULAW
@@ -289,6 +290,17 @@ module Kino::WAV
           dst[out_idx] = sample.clamp(-1.0_f32, 1.0_f32)
           out_idx += 1
         end
+      end
+    end
+
+    private def decode_float_sample(src : Bytes, off : Int32) : Float32
+      le = IO::ByteFormat::LittleEndian
+      if @bits_per_sample == 64
+        val = le.decode(Float64, src[off, 8])
+        val.finite? ? val.clamp(-1.0_f64, 1.0_f64).to_f32 : 0.0_f32
+      else
+        val = le.decode(Float32, src[off, 4])
+        val.finite? ? val.clamp(-1.0_f32, 1.0_f32) : 0.0_f32
       end
     end
 
