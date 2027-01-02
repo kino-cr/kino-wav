@@ -8,5 +8,5 @@ authors:
 
 dependencies:
   kino-pcm:
-    github: kino-cr/kino-pcm
+    github: kino-player/kino-pcm
     branch: main
