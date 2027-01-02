@@ -23,6 +23,7 @@ module Kino::WAV
     @audio_format : UInt16 = 0_u16
     @block_align : Int32 = 0
     @samples_per_block : Int32 = 1
+    @fact_frames : Int64? = nil
     @data_offset : Int64? = nil
     @raw_buf : Bytes = Bytes.empty
     @block_pcm : Slice(Float32) = Slice(Float32).empty
@@ -94,14 +95,21 @@ module Kino::WAV
     end
 
     private def read_adpcm(buffer : Slice(Float32)) : Int32
-      requested = buffer.size // @channels
+      requested = (buffer.size // @channels).to_i64
+      if tf = @total_frames
+        remaining = tf - @current_frame
+        requested = remaining if remaining < requested
+      end
+      return 0 if requested <= 0
+
+      req = requested.to_i
       written = 0
-      while written < requested
+      while written < req
         if @block_cursor >= @block_frames
           break unless decode_next_adpcm_block!
         end
         avail = @block_frames - @block_cursor
-        take = Math.min(avail, requested - written)
+        take = Math.min(avail, req - written)
         n = take * @channels
         buffer[written * @channels, n].copy_from(@block_pcm[@block_cursor * @channels, n])
         @block_cursor += take
@@ -147,6 +155,8 @@ module Kino::WAV
         when "fmt "
           parse_fmt_chunk!(chunk_size)
           found_fmt = true
+        when "fact"
+          parse_fact_chunk!(chunk_size)
         when "data"
           data_size = chunk_size
           @data_offset = current_io_pos
@@ -192,12 +202,34 @@ module Kino::WAV
       skip_bytes(1_i64) if chunk_size.odd?
     end
 
+    private def parse_fact_chunk!(chunk_size : Int64) : Nil
+      if chunk_size >= 4
+        buf = Bytes.new(4)
+        raise Error.new("Truncated WAV fact chunk") unless read_exact(buf)
+        val = IO::ByteFormat::LittleEndian.decode(UInt32, buf).to_i64
+        @fact_frames = val unless val == 0xFFFFFFFF_i64
+        skip_bytes(chunk_size - 4 + (chunk_size.odd? ? 1_i64 : 0_i64))
+      else
+        skip_bytes(chunk_size + (chunk_size.odd? ? 1_i64 : 0_i64))
+      end
+    end
+
     private def assign_default_samples_per_block! : Nil
       return unless @samples_per_block <= 1
       if @audio_format == FORMAT_IMA_ADPCM
         @samples_per_block = 1 + ((@block_align - 4 * @channels) * 2) // @channels
       elsif @audio_format == FORMAT_MS_ADPCM
         @samples_per_block = 2 + ((@block_align - 7 * @channels) * 2) // @channels
+      end
+    end
+
+    private def partial_adpcm_frames(rem_bytes : Int32) : Int32
+      if @audio_format == FORMAT_IMA_ADPCM
+        rem_bytes < 4 * @channels ? 0 : 1 + ((rem_bytes - 4 * @channels) // (4 * @channels)) * 8
+      elsif @audio_format == FORMAT_MS_ADPCM
+        rem_bytes < 7 * @channels ? 0 : 2 + ((rem_bytes - 7 * @channels) * 2) // @channels
+      else
+        0
       end
     end
 
@@ -212,7 +244,18 @@ module Kino::WAV
                         else
                           data_size
                         end
-      adpcm? ? (effective_bytes // @block_align) * @samples_per_block : effective_bytes // @block_align
+      if adpcm?
+        full_blocks = effective_bytes // @block_align
+        rem_bytes = (effective_bytes % @block_align).to_i
+        block_capacity = full_blocks * @samples_per_block + partial_adpcm_frames(rem_bytes)
+        if ff = @fact_frames
+          Math.min(ff, block_capacity)
+        else
+          block_capacity
+        end
+      else
+        effective_bytes // @block_align
+      end
     end
 
     private def validate_format! : Nil

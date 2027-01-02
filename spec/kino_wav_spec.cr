@@ -32,6 +32,21 @@ private def wav_correlation(a : Slice(Float32), b : Slice(Float32)) : Float64
   denom > 0.0 ? dot / denom : 0.0
 end
 
+private def wav_snr_db(reference : Slice(Float32), actual : Slice(Float32)) : Float64
+  n = Math.min(reference.size, actual.size)
+  return -Float64::INFINITY if n == 0
+  signal_power = 0.0
+  noise_power = 0.0
+  n.times do |i|
+    ref = reference[i].to_f64
+    err = ref - actual[i].to_f64
+    signal_power += ref * ref
+    noise_power += err * err
+  end
+  return Float64::INFINITY if noise_power == 0.0
+  10.0 * Math.log10(signal_power / noise_power)
+end
+
 describe Kino::WAV do
   it "round-trips PCM16, PCM24, Float32, Float64, A-law, and u-law mono & stereo over IO streams" do
     samples = Slice(Float32).new(960) do |i|
@@ -345,5 +360,169 @@ describe Kino::WAV do
     dec2 = Kino::WAV.decode(io2)
     dec2.frames.should eq(240)
     wav_correlation(samples, dec2.samples).should be > 0.995
+  end
+
+  it "round-trips IMA-ADPCM and MS-ADPCM mono & stereo with exact frame counts, SNR > 30 dB, and seeking" do
+    sr = 48_000
+    frames = 4800
+
+    [
+      {Kino::WAV::SampleFormat::IMAADPCM, 0x0011_u16},
+      {Kino::WAV::SampleFormat::MSADPCM, 0x0002_u16},
+    ].each do |fmt, expected_tag|
+      fmt.wav_format_tag.should eq(expected_tag)
+      fmt.bits_per_sample.should eq(4_u16)
+
+      [1, 2].each do |channels|
+        samples = Slice(Float32).new(frames * channels) do |i|
+          ch = i % channels
+          f = i // channels
+          freq = ch == 0 ? 440.0 : 660.0
+          (Math.sin(2.0 * Math::PI * freq * f / sr) * 0.75).to_f32
+        end
+
+        wav = Kino::WAV.encode(samples, sample_rate: sr, channels: channels, format: fmt)
+        dec = Kino::WAV.decode(wav)
+        dec.sample_rate.should eq(sr)
+        dec.channels.should eq(channels)
+        dec.bits_per_sample.should eq(4)
+        dec.frames.should eq(frames)
+        wav_snr_db(samples, dec.samples).should be > 30.0
+
+        # Streaming chunked writes produce identical decoded output and exact frame count
+        stream_io = IO::Memory.new
+        enc = Kino::WAV::Encoder.new(stream_io, sample_rate: sr, channels: channels, format: fmt)
+        pos = 0
+        while pos < frames
+          chunk_frames = Math.min(137, frames - pos)
+          enc.write_interleaved(samples[pos * channels, chunk_frames * channels])
+          pos += chunk_frames
+        end
+        enc.finish
+        enc.frames_written.should eq(frames.to_i64)
+        stream_io.rewind
+        stream_dec = Kino::WAV.decode(stream_io)
+        stream_dec.frames.should eq(frames)
+        stream_dec.samples.should eq(dec.samples)
+
+        # Seeking to various offsets (start, mid-block, block boundary, near EOF, EOF)
+        d = Kino::WAV::Decoder.new(IO::Memory.new(wav, writeable: false))
+        d.total_frames.should eq(frames.to_i64)
+        [0_i64, 500_i64, 1017_i64, 2036_i64, 3500_i64, (frames - 50).to_i64].each do |target|
+          d.seek(target)
+          d.current_frame.should eq(target)
+          want = Math.min(256, frames - target.to_i)
+          buf = Slice(Float32).new(want * channels)
+          d.read(buf).should eq(want)
+          buf.should eq(dec.samples[target.to_i * channels, want * channels])
+        end
+        d.seek(frames.to_i64)
+        d.read(Slice(Float32).new(16 * channels)).should eq(0)
+
+        # Non-seekable encode & decode with known total_frames
+        ns_mem = IO::Memory.new
+        Kino::WAV.encode(NonSeekableIO.new(ns_mem), samples, sample_rate: sr, channels: channels, format: fmt)
+        ns_mem.rewind
+        ns_dec = Kino::WAV.decode(NonSeekableIO.new(ns_mem))
+        ns_dec.frames.should eq(frames)
+        ns_dec.samples.should eq(dec.samples)
+
+        # Unbounded non-seekable streaming encode & decode (no total_frames)
+        unbounded_mem = IO::Memory.new
+        unbounded_enc = Kino::WAV::Encoder.new(NonSeekableIO.new(unbounded_mem), sample_rate: sr, channels: channels, format: fmt)
+        unbounded_enc.write_interleaved(samples)
+        unbounded_enc.finish
+        unbounded_mem.rewind
+        unbounded_dec = Kino::WAV.decode(NonSeekableIO.new(unbounded_mem))
+        unbounded_dec.frames.should be >= frames
+        wav_snr_db(samples, unbounded_dec.samples[0, samples.size]).should be > 30.0
+      end
+
+      # Edge cases: empty, 1 frame, 2 frames, exact block boundary, and unsupported channel count
+      spb_mono = fmt.imaadpcm? ? 2041 : 2036
+      [0, 1, 2, spb_mono].each do |edge_frames|
+        edge = Slice(Float32).new(edge_frames) { |i| (Math.sin(2.0 * Math::PI * 440.0 * i / sr) * 0.5).to_f32 }
+        edge_wav = Kino::WAV.encode(edge, sample_rate: sr, channels: 1, format: fmt)
+        edge_dec = Kino::WAV.decode(edge_wav)
+        edge_dec.frames.should eq(edge_frames)
+      end
+
+      expect_raises(ArgumentError) do
+        Kino::WAV::Encoder.new(IO::Memory.new, sample_rate: sr, channels: 3, format: fmt)
+      end
+    end
+  end
+
+  it "encodes IMA-ADPCM and MS-ADPCM WAVs decoded cleanly by ffmpeg with SNR > 30 dB" do
+    ffmpeg = Process.find_executable("ffmpeg")
+    next unless ffmpeg
+    ffprobe = Process.find_executable("ffprobe")
+
+    sr = 44_100
+    frames = 4410
+    le = IO::ByteFormat::LittleEndian
+
+    [
+      {Kino::WAV::SampleFormat::IMAADPCM, "adpcm_ima_wav"},
+      {Kino::WAV::SampleFormat::MSADPCM, "adpcm_ms"},
+    ].each do |fmt, expected_codec|
+      [1, 2].each do |channels|
+        samples = Slice(Float32).new(frames * channels) do |i|
+          ch = i % channels
+          f = i // channels
+          freq = ch == 0 ? 440.0 : 554.37
+          (Math.sin(2.0 * Math::PI * freq * f / sr) * 0.75).to_f32
+        end
+
+        tmp = File.tempfile("kino-wav-enc-#{expected_codec}-#{channels}ch", ".wav")
+        begin
+          File.open(tmp.path, "wb") do |io|
+            Kino::WAV.encode(io, samples, sample_rate: sr, channels: channels, format: fmt)
+          end
+
+          stdout = IO::Memory.new
+          stderr = IO::Memory.new
+          status = Process.run(
+            ffmpeg,
+            ["-v", "error", "-i", tmp.path, "-f", "f32le", "-"],
+            output: stdout,
+            error: stderr
+          )
+          status.success?.should be_true
+          stderr.to_s.should eq("")
+
+          raw = stdout.to_slice
+          (raw.size % 4).should eq(0)
+          ff_samples = Slice(Float32).new(raw.size // 4) { |i| le.decode(Float32, raw[i * 4, 4]) }
+          ff_samples.size.should be >= samples.size
+          wav_snr_db(samples, ff_samples[0, samples.size]).should be > 30.0
+
+          # Our decoder should match FFmpeg's decoded waveform closely
+          our_dec = File.open(tmp.path, "rb") { |io| Kino::WAV.decode(io) }
+          our_dec.frames.should eq(frames)
+          samples.size.times do |i|
+            (our_dec.samples[i] - ff_samples[i]).abs.should be <= 1e-4_f32
+          end
+
+          if ffprobe
+            probe_out = IO::Memory.new
+            probe_status = Process.run(
+              ffprobe,
+              ["-v", "error", "-show_streams", "-of", "json", tmp.path],
+              output: probe_out,
+              error: Process::Redirect::Close
+            )
+            probe_status.success?.should be_true
+            s = JSON.parse(probe_out.to_s)["streams"][0]
+            s["codec_name"].as_s.should eq(expected_codec)
+            s["sample_rate"].as_s.should eq(sr.to_s)
+            s["channels"].as_i.should eq(channels)
+            s["duration_ts"].as_i.should eq(frames)
+          end
+        ensure
+          tmp.delete
+        end
+      end
+    end
   end
 end
