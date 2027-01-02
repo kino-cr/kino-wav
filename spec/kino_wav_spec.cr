@@ -317,4 +317,33 @@ describe Kino::WAV do
       end
     end
   end
+
+  it "auto-finishes streams with Encoder.open, returns block value, and tolerates manual finish" do
+    samples = Slice(Float32).new(480) { |i| (Math.sin(2.0 * Math::PI * 440.0 * (i // 2) / 48_000.0) * 0.5).to_f32 }
+
+    io = IO::Memory.new
+    ret = Kino::WAV::Encoder.open(io, sample_rate: 48_000, channels: 2) do |enc|
+      enc.write_interleaved(samples)
+      :wav_done
+    end
+    ret.should eq(:wav_done)
+    io.rewind
+    dec = Kino::WAV.decode(io)
+    dec.sample_rate.should eq(48_000)
+    dec.channels.should eq(2)
+    dec.frames.should eq(240)
+    wav_correlation(samples, dec.samples).should be > 0.995
+
+    io2 = IO::Memory.new
+    ret2 = Kino::WAV::Encoder.open(io2, sample_rate: 48_000, channels: 2) do |enc|
+      enc.write_interleaved(samples)
+      enc.finish
+      42
+    end
+    ret2.should eq(42)
+    io2.rewind
+    dec2 = Kino::WAV.decode(io2)
+    dec2.frames.should eq(240)
+    wav_correlation(samples, dec2.samples).should be > 0.995
+  end
 end
